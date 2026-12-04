@@ -18,9 +18,9 @@ export class PullRequestCommentLimitError extends Error {}
  * they are discarded. Malformed pages or bodies and excessive retained bytes
  * fail closed.
  */
-export async function listBoundedPullRequestComments(): Promise<
-  PullRequestComment[]
-> {
+export async function listBoundedPullRequestComments(
+  pullRequestNumber = context.issue.number
+): Promise<PullRequestComment[]> {
   let observed = 0
   let observedBodyBytes = 0
   return octokit.paginate(
@@ -28,7 +28,7 @@ export async function listBoundedPullRequestComments(): Promise<
     {
       owner: context.repo.owner,
       repo: context.repo.repo,
-      issue_number: context.issue.number,
+      issue_number: pullRequestNumber,
       per_page: 100
     },
     response => {

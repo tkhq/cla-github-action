@@ -18,7 +18,8 @@ import {
   updateFile
 } from './persistence/persistence'
 import prCommentSetup, {
-  preparePrComment
+  preparePrComment,
+  applyAssessmentComment
 } from './pullrequest/pullRequestComment'
 import { errorMessage, errorStatus } from './shared/errors'
 import {
@@ -51,6 +52,48 @@ import {
   validateSigningCommentsUnchanged
 } from './pullrequest/signingCommentSnapshot'
 
+import { resolveWorkflowRunPullRequest } from './workflowRun'
+
+async function contributorsForPullRequest(
+  live: LivePullRequestSnapshot,
+  number: number
+) {
+  const authors = await getCommitters(live.headSha, number)
+  const required = includePullRequestOpener(
+    requiredSigners(authors),
+    live.opener,
+    number
+  )
+  return {
+    committers: checkAllowList(required),
+    openerMismatch: detectOpenerMismatch(authors, live.opener)
+  }
+}
+
+export async function assessWorkflowRun() {
+  const target = await resolveWorkflowRunPullRequest()
+  if (!target) return
+  const { committers, openerMismatch } = await contributorsForPullRequest(
+    target.live,
+    target.number
+  )
+  const { claFileContent } = parseClaFileResponse(await getFileContent())
+  const map = prepareCommiterMap(committers, claFileContent)
+  map.openerMismatch = openerMismatch
+  await applyAssessmentComment(target.number, map, target.revalidate)
+  await target.revalidate()
+  const passed = map.notSigned.length === 0 && !openerMismatch?.hardFail
+  core.setOutput('head_sha', target.live.headSha)
+  core.setOutput('cla_status', passed ? 'success' : 'failure')
+  core.setOutput('cla_passed', passed)
+  if (!passed)
+    core.setFailed(
+      openerMismatch?.hardFail
+        ? openerMismatchError(openerMismatch)
+        : 'One or more contributors need to sign the CLA.'
+    )
+}
+
 export async function setupClaCheck() {
   // A caller may use this output to authorize a follow-up check refresh. Keep
   // it false unless this run actually persists a newly accepted signature.
@@ -66,17 +109,11 @@ export async function setupClaCheck() {
   validateExpectedSigningComment(expectedSigningComment, pullRequestComments)
   let committerMap = getInitialCommittersMap()
 
-  const commitAuthors = await getCommitters(livePullRequest.headSha)
-  const openerMismatch = detectOpenerMismatch(
-    commitAuthors,
-    livePullRequest.opener
-  )
-  let committers = includePullRequestOpener(
-    requiredSigners(commitAuthors),
-    livePullRequest.opener,
+  const { committers, openerMismatch } = await contributorsForPullRequest(
+    livePullRequest,
     context.issue.number
   )
-  committers = checkAllowList(committers)
+  core.setOutput('head_sha', livePullRequest.headSha)
   if (openerMismatch) {
     // The missing-ledger bootstrap path publishes the first bot comment before
     // this function returns. Carry the guard into that path so its first
@@ -145,14 +182,18 @@ export async function setupClaCheck() {
       // bot status unchanged.
       await commentPlan.apply()
       if (openerMismatch?.hardFail) {
+        core.setOutput('cla_status', 'failure')
         core.setFailed(openerMismatchError(openerMismatch))
         return
       }
+      core.setOutput('cla_status', 'success')
       core.setOutput('cla_passed', true)
       core.info(`All contributors have signed the CLA 📝 ✅ `)
       return
     } else {
+      await validateLivePullRequest(livePullRequest)
       await commentPlan.apply()
+      core.setOutput('cla_status', 'failure')
       core.setFailed(
         `Committers of Pull Request number ${context.issue.number} have to sign the CLA 📝`
       )
@@ -319,15 +360,18 @@ async function createClaFileAndPRComment(
     () => validateExpectedSigningCommentLive(expectedSigningComment)
   )
   if (committerMap.openerMismatch?.hardFail) {
+    core.setOutput('cla_status', 'failure')
     throw new Error(openerMismatchError(committerMap.openerMismatch))
   }
   if (committers.length === 0) {
     // Bootstrap has already created the empty ledger and applied the
     // all-signed comment for an authenticated, allowlisted opener. Report a
     // pass only after that final comment write succeeded.
+    core.setOutput('cla_status', 'success')
     core.setOutput('cla_passed', true)
     return
   }
+  core.setOutput('cla_status', 'failure')
   throw new Error(
     `Committers of pull request ${context.issue.number} have to sign the CLA`
   )

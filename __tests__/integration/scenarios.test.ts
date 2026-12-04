@@ -51,6 +51,126 @@ describe('CLA action end-to-end scenarios', () => {
     resetEnv()
   })
 
+  describe('automatic advisory assessment', () => {
+    const commit = 'a'.repeat(40)
+    const path = '.github/workflows/main.yml'
+
+    function openPullRequest(associations: { number: number }[] = []) {
+      const repo = fake.repo('acme', 'widgets')
+      repo.addPullRequest({
+        number: 7,
+        head: {
+          sha: commit,
+          ref: 'topic',
+          apiRef: 'topic',
+          repoFullName: 'alice/widgets',
+          repoId: 222
+        },
+        commits: [{ author: { login: 'alice', id: 1001 } }]
+      })
+      repo.setFile('signatures/cla.json', { signedContributors: [] })
+      setInput('mode', 'assess')
+      setInput('trigger-workflow-path', path)
+      setContext({
+        eventName: 'workflow_run',
+        issueNumber: 0,
+        payload: {
+          action: 'requested',
+          repository: { id: repo.state.id },
+          workflow: { id: 10, path },
+          workflow_run: {
+            workflow_id: 10,
+            event: 'pull_request',
+            repository: { id: repo.state.id },
+            head_sha: commit,
+            head_branch: 'topic',
+            head_repository: {
+              owner: { login: 'alice' },
+              full_name: 'alice/widgets',
+              id: 222
+            },
+            pull_requests: associations
+          }
+        }
+      })
+      return repo
+    }
+
+    it('prompts an unsigned fork author without accepting declarations from the assessment', async () => {
+      const watch = watchCore()
+      const repo = openPullRequest()
+      repo.addComment(7, {
+        body: 'I have read the CLA Document and I hereby sign the CLA',
+        user: { login: 'alice', id: 1001, type: 'User' }
+      })
+      await runAction()
+      expect(watch.outputs).toContainEqual(['head_sha', commit])
+      expect(watch.outputs).toContainEqual(['cla_status', 'failure'])
+      expect(repo.listComments(7)).toHaveLength(2)
+      expect(repo.listComments(7)[1]?.body).toContain(
+        'I have read the CLA Document'
+      )
+      expect(repo.getFile('signatures/cla.json')).toEqual({
+        signedContributors: []
+      })
+      expect(fake.requestLog.some(r => r.method === 'PUT')).toBe(false)
+      watch.restore()
+    })
+
+    it('passes a returning contributor without posting a comment', async () => {
+      const watch = watchCore()
+      const repo = openPullRequest([{ number: 7 }])
+      repo.setFile('signatures/cla.json', {
+        signedContributors: [{ id: 1001, name: 'alice' }]
+      })
+      await runAction()
+      expect(watch.failures).toEqual([])
+      expect(watch.outputs).toContainEqual(['cla_status', 'success'])
+      expect(repo.listComments(7)).toEqual([])
+      watch.restore()
+    })
+
+    it('passes an allowlisted contributor and updates an existing pending prompt', async () => {
+      const watch = watchCore()
+      const repo = openPullRequest()
+      repo.addComment(7, {
+        body: 'CLA Assistant Lite bot',
+        user: { login: 'github-actions[bot]', id: 41898282, type: 'Bot' }
+      })
+      setInput('allowlist-ids', '1001')
+      await runAction()
+      expect(watch.failures).toEqual([])
+      expect(watch.outputs).toContainEqual(['cla_status', 'success'])
+      expect(repo.listComments(7)).toHaveLength(1)
+      expect(repo.listComments(7)[0]?.body).toContain(
+        'All contributors have signed'
+      )
+      watch.restore()
+    })
+
+    it('ignores a superseded workflow run without publishing a status on a newer head', async () => {
+      const watch = watchCore()
+      const repo = openPullRequest()
+      repo.state.pulls.get(7)!.head.sha = 'b'.repeat(40)
+      await runAction()
+      expect(watch.failures).toEqual([])
+      expect(watch.outputs).not.toContainEqual(['cla_status', 'success'])
+      expect(watch.outputs).not.toContainEqual(['cla_status', 'failure'])
+      expect(repo.listComments(7)).toEqual([])
+      watch.restore()
+    })
+
+    it('rejects a run belonging to a different workflow path before GitHub access', async () => {
+      const watch = watchCore()
+      openPullRequest()
+      setInput('trigger-workflow-path', '.github/workflows/other.yml')
+      await runAction()
+      expect(watch.failures.join(' ')).toContain('Invalid source workflow')
+      expect(fake.requestLog).toEqual([])
+      watch.restore()
+    })
+  })
+
   it('PR opened by an unsigned contributor: posts notice, fails check', async () => {
     const watch = watchCore()
     fake.repo('acme', 'widgets').addPullRequest({

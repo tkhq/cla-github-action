@@ -282,6 +282,32 @@ export function createFakeGitHubCore(): FakeGitHubCore {
       )
     }
   )
+  addRoute(getRoutes, '/repos/:owner/:repo/pulls', (m, _body, query) => {
+    const owner = decodeURIComponent(m[1]!)
+    const name = decodeURIComponent(m[2]!)
+    const repository = getRepo(owner, name)
+    const base = query.get('base')
+    const head = query.get('head')
+    const result = [...repository.pulls.values()]
+      .filter(
+        pr =>
+          (pr.state || 'open') === query.get('state') &&
+          (pr.base?.ref || 'main') === base &&
+          `${(pr.head.repoFullName || owner).split('/')[0]}:${pr.head.apiRef || 'feature/test'}` ===
+            head
+      )
+      .map(pr =>
+        JSON.parse(
+          dispatch(
+            getRoutes,
+            'GET',
+            `/repos/${owner}/${name}/pulls/${pr.number}`,
+            ''
+          ).body
+        )
+      )
+    return json(200, result)
+  })
   addRoute(getRoutes, '/repos/:owner/:repo/pulls/:num', m => {
     const owner = decodeURIComponent(m[1]!)
     const name = decodeURIComponent(m[2]!)

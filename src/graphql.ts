@@ -95,7 +95,8 @@ query($owner:String! $name:String! $number:Int! $cursor:String){
  * copyright holder, so it never creates a signing obligation.
  */
 export default async function getCommitters(
-  expectedHeadSha: string
+  expectedHeadSha: string,
+  pullRequestNumber = context.issue.number
 ): Promise<Committer[]> {
   try {
     if (!expectedHeadSha.trim()) {
@@ -117,7 +118,7 @@ export default async function getCommitters(
         addCommitter(committers, {
           name: 'Unknown Git identity',
           id: 0,
-          pullRequestNo: context.issue.number,
+          pullRequestNo: pullRequestNumber,
           ...roles
         })
         return
@@ -133,7 +134,7 @@ export default async function getCommitters(
       addCommitter(committers, {
         name,
         id,
-        pullRequestNo: context.issue.number,
+        pullRequestNo: pullRequestNumber,
         ...(id ? {} : email ? { email } : {}),
         ...roles
       })
@@ -150,7 +151,7 @@ export default async function getCommitters(
       const response = (await octokit.graphql(COMMITS_QUERY, {
         owner: context.repo.owner,
         name: context.repo.repo,
-        number: context.issue.number,
+        number: pullRequestNumber,
         cursor
       })) as GraphQLResponse
 

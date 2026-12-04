@@ -36,11 +36,26 @@ export async function validateLivePullRequest(
 ): Promise<LivePullRequestSnapshot> {
   const repository = `${context.repo.owner}/${context.repo.repo}`
   const repositoryId = validateEvent(repository)
+  const snapshot = await readLivePullRequest(
+    context.issue.number,
+    repositoryId,
+    expected
+  )
+  validatePayloadAgainstLive(snapshot, repository)
+  return snapshot
+}
+
+export async function readLivePullRequest(
+  number: number,
+  repositoryId: number,
+  expected?: LivePullRequestSnapshot
+): Promise<LivePullRequestSnapshot> {
+  const repository = `${context.repo.owner}/${context.repo.repo}`
 
   const response = await octokit.rest.pulls.get({
     owner: context.repo.owner,
     repo: context.repo.repo,
-    pull_number: context.issue.number
+    pull_number: number
   })
   const pullRequest = response.data
   const liveRepository = pullRequest.base.repo?.full_name
@@ -51,7 +66,7 @@ export async function validateLivePullRequest(
   const requiredBaseRef = getRequiredBaseRef()
   const opener = pullRequest.user
 
-  if (pullRequest.number !== context.issue.number) {
+  if (pullRequest.number !== number) {
     throw new Error(
       'Live Pull Request number does not match the event; refusing a CLA signature write'
     )
@@ -156,7 +171,6 @@ export async function validateLivePullRequest(
     )
   }
 
-  validatePayloadAgainstLive(snapshot, repository)
   return snapshot
 }
 
@@ -275,7 +289,7 @@ function validateEvent(repository: string): number {
   )
 }
 
-function validateEventRepository(repository: string): number {
+export function validateEventRepository(repository: string): number {
   const payloadRepository = context.payload.repository?.full_name
   const payloadRepositoryId = context.payload.repository?.id
   if (

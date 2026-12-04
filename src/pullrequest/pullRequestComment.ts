@@ -153,6 +153,29 @@ export async function preparePrComment(
   }
 }
 
+/** Update an existing prompt after a push, and stay quiet on a covered PR. */
+export async function applyAssessmentComment(
+  pullRequestNumber: number,
+  committerMap: CommitterMap,
+  beforeWrite: () => Promise<unknown>
+): Promise<void> {
+  const signed = committerMap.notSigned.length === 0
+  const comments = await listBoundedPullRequestComments(pullRequestNumber)
+  const existing = await getComment(comments)
+  if (existing?.body === commentContent(signed, committerMap)) return
+  if (!existing && signed && !committerMap.openerMismatch?.hardFail) return
+  await assertBotCommentPlanCurrent(
+    snapshotBotComment(existing),
+    pullRequestNumber
+  )
+  await beforeWrite()
+  if (existing) {
+    await updateComment(signed, committerMap, existing)
+  } else {
+    await createComment(signed, committerMap, pullRequestNumber)
+  }
+}
+
 async function applyCommentOperation(
   operation: () => Promise<void>
 ): Promise<void> {
@@ -175,9 +198,10 @@ function commentOperationError(error: unknown): Error {
  * prepared; applying the stale body would otherwise replace newer status.
  */
 async function assertBotCommentPlanCurrent(
-  expected: BotCommentSnapshot | undefined
+  expected: BotCommentSnapshot | undefined,
+  pullRequestNumber = context.issue.number
 ): Promise<void> {
-  const comments = await listBoundedPullRequestComments()
+  const comments = await listBoundedPullRequestComments(pullRequestNumber)
   const current = snapshotBotComment(await getComment(comments))
   if (!sameBotComment(expected, current)) {
     throw new Error(STALE_BOT_COMMENT_ERROR)
@@ -234,13 +258,14 @@ function mergeBotCommentSnapshot(
 
 async function createComment(
   signed: boolean,
-  committerMap: CommitterMap
+  committerMap: CommitterMap,
+  pullRequestNumber = context.issue.number
 ): Promise<void> {
   await octokit.rest.issues
     .createComment({
       owner: context.repo.owner,
       repo: context.repo.repo,
-      issue_number: context.issue.number,
+      issue_number: pullRequestNumber,
       body: commentContent(signed, committerMap)
     })
     .catch(error => {

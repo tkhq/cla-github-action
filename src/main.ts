@@ -1,5 +1,5 @@
 import { context } from '@actions/github'
-import { setupClaCheck } from './setupClaCheck'
+import { assessWorkflowRun, setupClaCheck } from './setupClaCheck'
 import { lockPullRequest } from './pullrequest/pullRequestLock'
 
 import * as core from '@actions/core'
@@ -13,6 +13,7 @@ export async function run() {
     core.info(`CLA Assistant GitHub Action bot has started the process`)
     core.setOutput('signature_recorded', false)
     core.setOutput('cla_passed', false)
+    core.setOutput('cla_status', '')
     core.setOutput('signer_authorized', false)
     setSignerDecision('error')
     core.setOutput('head_sha', '')
@@ -28,9 +29,13 @@ export async function run() {
       await runSignerPreflight()
       return
     }
+    if (mode === 'assess') {
+      await assessWorkflowRun()
+      return
+    }
     if (mode !== 'sign') {
       throw new Error(
-        `Unsupported action mode '${mode}'. Use 'sign' or 'signer-preflight'.`
+        `Unsupported action mode '${mode}'. Use 'sign', 'assess', or 'signer-preflight'.`
       )
     }
 

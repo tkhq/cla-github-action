@@ -48372,7 +48372,7 @@ query($owner:String! $name:String! $number:Int! $cursor:String){
  * commit (a maintainer, GitHub's web-flow merge, a rebase tool), not a
  * copyright holder, so it never creates a signing obligation.
  */
-async function getCommitters(expectedHeadSha) {
+async function getCommitters(expectedHeadSha, pullRequestNumber = github_context.issue.number) {
     try {
         if (!expectedHeadSha.trim()) {
             throw new Error('The live Pull Request head commit is missing; refusing to query commit identities');
@@ -48387,7 +48387,7 @@ async function getCommitters(expectedHeadSha) {
                 addCommitter(committers, {
                     name: 'Unknown Git identity',
                     id: 0,
-                    pullRequestNo: github_context.issue.number,
+                    pullRequestNo: pullRequestNumber,
                     ...roles
                 });
                 return;
@@ -48401,7 +48401,7 @@ async function getCommitters(expectedHeadSha) {
             addCommitter(committers, {
                 name,
                 id,
-                pullRequestNo: github_context.issue.number,
+                pullRequestNo: pullRequestNumber,
                 ...(id ? {} : email ? { email } : {}),
                 ...roles
             });
@@ -48416,7 +48416,7 @@ async function getCommitters(expectedHeadSha) {
             const response = (await octokit.graphql(COMMITS_QUERY, {
                 owner: github_context.repo.owner,
                 name: github_context.repo.repo,
-                number: github_context.issue.number,
+                number: pullRequestNumber,
                 cursor
             }));
             const pullRequest = response?.repository?.pullRequest;
@@ -48708,13 +48708,13 @@ class PullRequestCommentLimitError extends Error {
  * they are discarded. Malformed pages or bodies and excessive retained bytes
  * fail closed.
  */
-async function listBoundedPullRequestComments() {
+async function listBoundedPullRequestComments(pullRequestNumber = github_context.issue.number) {
     let observed = 0;
     let observedBodyBytes = 0;
     return octokit.paginate(octokit.rest.issues.listComments, {
         owner: github_context.repo.owner,
         repo: github_context.repo.repo,
-        issue_number: github_context.issue.number,
+        issue_number: pullRequestNumber,
         per_page: 100
     }, response => {
         const page = response.data;
@@ -49103,6 +49103,24 @@ async function preparePrComment(committerMap, committers, preloadedComments, acc
         throw commentOperationError(error);
     }
 }
+/** Update an existing prompt after a push, and stay quiet on a covered PR. */
+async function applyAssessmentComment(pullRequestNumber, committerMap, beforeWrite) {
+    const signed = committerMap.notSigned.length === 0;
+    const comments = await listBoundedPullRequestComments(pullRequestNumber);
+    const existing = await getComment(comments);
+    if (existing?.body === commentContent(signed, committerMap))
+        return;
+    if (!existing && signed && !committerMap.openerMismatch?.hardFail)
+        return;
+    await assertBotCommentPlanCurrent(snapshotBotComment(existing), pullRequestNumber);
+    await beforeWrite();
+    if (existing) {
+        await updateComment(signed, committerMap, existing);
+    }
+    else {
+        await createComment(signed, committerMap, pullRequestNumber);
+    }
+}
 async function applyCommentOperation(operation) {
     try {
         await operation();
@@ -49119,8 +49137,8 @@ function commentOperationError(error) {
  * concurrent run may have created or updated the marker after this plan was
  * prepared; applying the stale body would otherwise replace newer status.
  */
-async function assertBotCommentPlanCurrent(expected) {
-    const comments = await listBoundedPullRequestComments();
+async function assertBotCommentPlanCurrent(expected, pullRequestNumber = github_context.issue.number) {
+    const comments = await listBoundedPullRequestComments(pullRequestNumber);
     const current = snapshotBotComment(await getComment(comments));
     if (!sameBotComment(expected, current)) {
         throw new Error(STALE_BOT_COMMENT_ERROR);
@@ -49165,12 +49183,12 @@ function mergeBotCommentSnapshot(previous, updated, fallbackBody) {
         updatedAt: response?.updatedAt ?? previous.updatedAt
     };
 }
-async function createComment(signed, committerMap) {
+async function createComment(signed, committerMap, pullRequestNumber = github_context.issue.number) {
     await octokit.rest.issues
         .createComment({
         owner: github_context.repo.owner,
         repo: github_context.repo.repo,
-        issue_number: github_context.issue.number,
+        issue_number: pullRequestNumber,
         body: commentContent(signed, committerMap)
     })
         .catch(error => {
@@ -49268,10 +49286,16 @@ const OPEN_PULL_REQUEST_TARGET_ACTIONS = new Set([
 async function validateLivePullRequest(expected) {
     const repository = `${github_context.repo.owner}/${github_context.repo.repo}`;
     const repositoryId = validateEvent(repository);
+    const snapshot = await readLivePullRequest(github_context.issue.number, repositoryId, expected);
+    validatePayloadAgainstLive(snapshot, repository);
+    return snapshot;
+}
+async function readLivePullRequest(number, repositoryId, expected) {
+    const repository = `${github_context.repo.owner}/${github_context.repo.repo}`;
     const response = await octokit.rest.pulls.get({
         owner: github_context.repo.owner,
         repo: github_context.repo.repo,
-        pull_number: github_context.issue.number
+        pull_number: number
     });
     const pullRequest = response.data;
     const liveRepository = pullRequest.base.repo?.full_name;
@@ -49281,7 +49305,7 @@ async function validateLivePullRequest(expected) {
     const liveHeadRepositoryId = pullRequest.head.repo?.id;
     const requiredBaseRef = getRequiredBaseRef();
     const opener = pullRequest.user;
-    if (pullRequest.number !== github_context.issue.number) {
+    if (pullRequest.number !== number) {
         throw new Error('Live Pull Request number does not match the event; refusing a CLA signature write');
     }
     if (pullRequest.state !== 'open') {
@@ -49352,7 +49376,6 @@ async function validateLivePullRequest(expected) {
                 expected.opener.login.toLowerCase())) {
         throw new Error('Live Pull Request identity changed during the CLA check; refusing a CLA signature write');
     }
-    validatePayloadAgainstLive(snapshot, repository);
     return snapshot;
 }
 /**
@@ -49650,6 +49673,73 @@ function isCurrentSignature(comment) {
         isCommentSignedByUser(comment.body ?? '', comment.user.login, comment.user.type, comment.user.id));
 }
 
+;// CONCATENATED MODULE: ./src/workflowRun.ts
+
+
+
+
+
+/** Fork workflow runs can omit pull_requests. Resolve from GitHub's live
+ * base-repository PR list, then bind the result to the triggering fork/ref/SHA.
+ */
+async function resolveWorkflowRunPullRequest() {
+    const repository = `${github_context.repo.owner}/${github_context.repo.repo}`;
+    const repositoryId = validateEventRepository(repository);
+    const run = github_context.payload.workflow_run;
+    const workflow = github_context.payload.workflow;
+    const source = run?.head_repository;
+    const path = getInput('trigger-workflow-path', { required: true });
+    if (github_context.eventName !== 'workflow_run' ||
+        github_context.payload.action !== 'requested' ||
+        run?.event !== 'pull_request' ||
+        run.repository?.id !== repositoryId ||
+        workflow?.path !== path ||
+        workflow.id !== run.workflow_id ||
+        !run.head_branch ||
+        !/^[a-f0-9]{40}$/i.test(run.head_sha) ||
+        !source?.owner?.login ||
+        !source.full_name ||
+        !Number.isSafeInteger(source.id) ||
+        source.id <= 0 ||
+        !Array.isArray(run.pull_requests)) {
+        throw new Error('Invalid source workflow or PR head identity for CLA assessment');
+    }
+    const { data: candidates } = await octokit.rest.pulls.list({
+        ...github_context.repo,
+        state: 'open',
+        base: getRequiredBaseRef(),
+        head: `${source.owner.login}:${run.head_branch}`,
+        per_page: 100
+    });
+    const matches = candidates.filter(pr => pr.base.repo.id === repositoryId &&
+        pr.head.repo?.id === source.id &&
+        pr.head.repo.full_name.toLowerCase() === source.full_name.toLowerCase() &&
+        pr.head.ref === run.head_branch &&
+        pr.head.sha === run.head_sha &&
+        (run.pull_requests.length === 0 ||
+            run.pull_requests.some((linked) => linked.number === pr.number)));
+    if (matches.length === 0) {
+        info('No open pull request still matches the triggering workflow run.');
+        return;
+    }
+    if (matches.length !== 1 || candidates.length === 100) {
+        throw new Error('Cannot identify a unique open pull request for the triggering workflow run');
+    }
+    const number = matches[0].number;
+    const live = await readLivePullRequest(number, repositoryId);
+    if (live.headSha !== run.head_sha ||
+        live.headRepositoryId !== source.id ||
+        live.headRef !== run.head_branch) {
+        info('The pull request changed before assessment.');
+        return;
+    }
+    return {
+        number,
+        live,
+        revalidate: () => readLivePullRequest(number, repositoryId, live)
+    };
+}
+
 ;// CONCATENATED MODULE: ./src/setupClaCheck.ts
 
 
@@ -49664,6 +49754,34 @@ function isCurrentSignature(comment) {
 
 
 
+
+async function contributorsForPullRequest(live, number) {
+    const authors = await getCommitters(live.headSha, number);
+    const required = includePullRequestOpener(requiredSigners(authors), live.opener, number);
+    return {
+        committers: checkAllowList(required),
+        openerMismatch: detectOpenerMismatch(authors, live.opener)
+    };
+}
+async function assessWorkflowRun() {
+    const target = await resolveWorkflowRunPullRequest();
+    if (!target)
+        return;
+    const { committers, openerMismatch } = await contributorsForPullRequest(target.live, target.number);
+    const { claFileContent } = parseClaFileResponse(await getFileContent());
+    const map = setupClaCheck_prepareCommiterMap(committers, claFileContent);
+    map.openerMismatch = openerMismatch;
+    await applyAssessmentComment(target.number, map, target.revalidate);
+    await target.revalidate();
+    const passed = map.notSigned.length === 0 && !openerMismatch?.hardFail;
+    setOutput('head_sha', target.live.headSha);
+    setOutput('cla_status', passed ? 'success' : 'failure');
+    setOutput('cla_passed', passed);
+    if (!passed)
+        setFailed(openerMismatch?.hardFail
+            ? openerMismatchError(openerMismatch)
+            : 'One or more contributors need to sign the CLA.');
+}
 async function setupClaCheck() {
     // A caller may use this output to authorize a follow-up check refresh. Keep
     // it false unless this run actually persists a newly accepted signature.
@@ -49678,10 +49796,8 @@ async function setupClaCheck() {
     const pullRequestComments = await listBoundedPullRequestComments();
     validateExpectedSigningComment(expectedSigningComment, pullRequestComments);
     let committerMap = getInitialCommittersMap();
-    const commitAuthors = await getCommitters(livePullRequest.headSha);
-    const openerMismatch = detectOpenerMismatch(commitAuthors, livePullRequest.opener);
-    let committers = includePullRequestOpener(requiredSigners(commitAuthors), livePullRequest.opener, github_context.issue.number);
-    committers = checkAllowList(committers);
+    const { committers, openerMismatch } = await contributorsForPullRequest(livePullRequest, github_context.issue.number);
+    setOutput('head_sha', livePullRequest.headSha);
     if (openerMismatch) {
         // The missing-ledger bootstrap path publishes the first bot comment before
         // this function returns. Carry the guard into that path so its first
@@ -49724,15 +49840,19 @@ async function setupClaCheck() {
             // bot status unchanged.
             await commentPlan.apply();
             if (openerMismatch?.hardFail) {
+                setOutput('cla_status', 'failure');
                 setFailed(openerMismatchError(openerMismatch));
                 return;
             }
+            setOutput('cla_status', 'success');
             setOutput('cla_passed', true);
             info(`All contributors have signed the CLA 📝 ✅ `);
             return;
         }
         else {
+            await validateLivePullRequest(livePullRequest);
             await commentPlan.apply();
+            setOutput('cla_status', 'failure');
             setFailed(`Committers of Pull Request number ${github_context.issue.number} have to sign the CLA 📝`);
         }
     }
@@ -49847,15 +49967,18 @@ async function createClaFileAndPRComment(committers, committerMap, livePullReque
     // path. Never publish all-signed status for an empty new ledger.
     await prCommentSetup(committerMap, committers, pullRequestComments, false, undefined, () => validateExpectedSigningCommentLive(expectedSigningComment));
     if (committerMap.openerMismatch?.hardFail) {
+        setOutput('cla_status', 'failure');
         throw new Error(openerMismatchError(committerMap.openerMismatch));
     }
     if (committers.length === 0) {
         // Bootstrap has already created the empty ledger and applied the
         // all-signed comment for an authenticated, allowlisted opener. Report a
         // pass only after that final comment write succeeded.
+        setOutput('cla_status', 'success');
         setOutput('cla_passed', true);
         return;
     }
+    setOutput('cla_status', 'failure');
     throw new Error(`Committers of pull request ${github_context.issue.number} have to sign the CLA`);
 }
 async function recoverConcurrentLedgerCreate(createError) {
@@ -50132,6 +50255,7 @@ async function run() {
         info(`CLA Assistant GitHub Action bot has started the process`);
         setOutput('signature_recorded', false);
         setOutput('cla_passed', false);
+        setOutput('cla_status', '');
         setOutput('signer_authorized', false);
         setSignerDecision('error');
         setOutput('head_sha', '');
@@ -50145,8 +50269,12 @@ async function run() {
             await runSignerPreflight();
             return;
         }
+        if (mode === 'assess') {
+            await assessWorkflowRun();
+            return;
+        }
         if (mode !== 'sign') {
-            throw new Error(`Unsupported action mode '${mode}'. Use 'sign' or 'signer-preflight'.`);
+            throw new Error(`Unsupported action mode '${mode}'. Use 'sign', 'assess', or 'signer-preflight'.`);
         }
         if (github_context.payload.action === 'closed') {
             if (lockPullRequestAfterMerge() &&

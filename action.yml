@@ -8,10 +8,13 @@ inputs:
   mode:
     description: >
       Execution mode. The default 'sign' mode reads and updates the configured
-      signature ledger. Set 'signer-preflight' only in an unprivileged gate to
+      signature ledger. Use 'assess' on a workflow_run event to check existing
+      signatures without writing the ledger. Set 'signer-preflight' only in an unprivileged gate to
       authenticate the current exact signing comment and emit
       'signer_authorized' without writing comments or signature data.
     default: "sign"
+  trigger-workflow-path:
+    description: "Path of the pull_request workflow allowed to trigger assess mode."
   path-to-signatures:
     description: "Give a path for storing CLAs in a json file "
     default: "./signatures/cla.json"
@@ -96,11 +99,9 @@ inputs:
     default: "true"
 outputs:
   cla_passed:
-    description: >
-      Set to 'true' only after the write-capable signer has confirmed that all
-      required contributors have signed and successfully applied the final
-      all-signed CLA bot comment. It remains 'false' for preflight, unsigned,
-      closed, and error runs.
+    description: "True when the signer or automatic assessment confirms all required contributors are covered."
+  cla_status:
+    description: "Advisory policy result (success or failure). Empty for a skipped or incomplete assessment."
   signer_authorized:
     description: >
       Set to 'true' only when signer-preflight mode verifies that the current
@@ -130,8 +131,8 @@ outputs:
       output independently of the CLA-check pass/fail.
   head_sha:
     description: >
-      In signer-preflight mode, the exact live Pull Request head commit SHA
-      observed after validation. Pass this value as 'expected-head-sha' to the
+      Exact live Pull Request head commit SHA observed by sign, assess, or
+      signer-preflight mode. Pass this value as 'expected-head-sha' to the
       write-capable signer so a force-push between jobs fails closed.
   base_sha:
     description: >

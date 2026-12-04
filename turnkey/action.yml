@@ -7,6 +7,12 @@ inputs:
   private-key:
     description: "Private key of that GitHub App"
     required: true
+  direct-signing:
+    description: "Filter the caller to signing and recheck comments on open PRs. Set to 'false' to rerun an existing pull_request_target check."
+    default: 'true'
+  pr-workflow:
+    description: "Path to the pull_request workflow that triggers advisory CLA statuses. Publishing statuses requires statuses: write."
+    required: false
   path-to-document:
     description: "Absolute HTTPS URL of the CLA. Defaults to CLA.md in the calling repository."
     default: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.repository.default_branch }}/CLA.md
@@ -15,17 +21,17 @@ runs:
   steps:
     - name: "Mint CLA signatures app token"
       id: app_token
-      if: github.event_name != 'issue_comment'
+      if: github.event_name != 'issue_comment' || inputs.direct-signing == 'true'
       uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
       with:
         app-id: ${{ inputs.app-id }}
         private-key: ${{ inputs.private-key }}
         owner: tkhq
         repositories: cla-signatures
-        permission-contents: write
+        permission-contents: ${{ github.event_name == 'workflow_run' && 'read' || 'write' }}
         permission-members: read
     - name: "Build tkhq member allowlist"
-      if: github.event_name != 'issue_comment'
+      if: github.event_name != 'issue_comment' || inputs.direct-signing == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ steps.app_token.outputs.token }}
@@ -50,12 +56,14 @@ runs:
         echo "CLA_ALLOWLIST_IDS=${list}" >> "$GITHUB_ENV"
     - name: "CLA Assistant"
       id: cla_action
-      if: github.event_name != 'issue_comment'
-      uses: tkhq/cla-github-action@44731e8bc2120b726d651a1c1d90721411c75eb7
+      if: github.event_name != 'issue_comment' || inputs.direct-signing == 'true'
+      uses: tkhq/cla-github-action@434bccc2a09f9e5a910412ce902c49457f89fece
       env:
         GITHUB_TOKEN: ${{ github.token }}
         PERSONAL_ACCESS_TOKEN: ${{ steps.app_token.outputs.token }}
       with:
+        mode: ${{ github.event_name == 'workflow_run' && 'assess' || 'sign' }}
+        trigger-workflow-path: ${{ inputs.pr-workflow }}
         path-to-signatures: 'signatures/version1/cla.json'
         path-to-document: ${{ inputs.path-to-document }}
         branch: 'main'
@@ -64,8 +72,21 @@ runs:
         allowlist-ids: ${{ env.CLA_ALLOWLIST_IDS }}
         required-base-ref: 'main'
         require-opener-as-author: 'true'
+    - name: Publish advisory CLA status
+      if: >-
+        !cancelled() && inputs.pr-workflow != '' && steps.cla_action.outputs.head_sha != '' &&
+        (steps.cla_action.outputs.cla_status == 'success' || steps.cla_action.outputs.cla_status == 'failure')
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SHA: ${{ steps.cla_action.outputs.head_sha }}
+        STATE: ${{ steps.cla_action.outputs.cla_status }}
+      run: |
+        gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+          -f context=CLA -f state="$STATE" \
+          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
     - name: "Re-run the pull request CLA check"
-      if: github.event_name == 'issue_comment'
+      if: github.event_name == 'issue_comment' && inputs.direct-signing != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
